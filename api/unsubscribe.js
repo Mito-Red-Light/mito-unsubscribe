@@ -11,7 +11,7 @@
  * Deployment (Vercel):
  *   1. Drop this file at api/unsubscribe.js in any Vercel project tied to
  *      mitoredforbusiness.com (or a subdomain).
- *   2. Add env var SMARTLEAD_API_KEY in Vercel project settings.
+ *   2. Add env vars SMARTLEAD_API_KEY and HUBSPOT_SERVICE_KEY in Vercel project settings.
  *   3. Point unsubscribe.html at /api/unsubscribe (already configured).
  *
  * Deployment (Cloudflare Workers):
@@ -73,30 +73,17 @@ export default async function handler(req, res) {
       return res.status(502).json({ error: 'Upstream failure' });
     }
 
-    // Also log to your own system so you have a record independent of Smartlead.
-    // Optional: POST to a Pipedrive update that sets Do-Not-Contact = 'unsub'.
-    // Using the person custom field key from .env.pipedrive.
-    if (process.env.PIPEDRIVE_API_TOKEN) {
+    // CRM record: set do_not_contact = unsub on the HubSpot contact (portal 243515496).
+    // Non-fatal: the Smartlead block above is the hard stop; a HubSpot hiccup
+    // must not fail the unsubscribe for the person.
+    if (process.env.HUBSPOT_SERVICE_KEY) {
       try {
-        const searchUrl = `https://mitoredforbusiness.pipedrive.com/api/v1/persons/search?term=${encodeURIComponent(email)}&fields=email&exact_match=true&limit=1&api_token=${process.env.PIPEDRIVE_API_TOKEN}`;
-        const searchRes = await fetch(searchUrl);
-        const searchJson = await searchRes.json();
-        const personId = searchJson?.data?.items?.[0]?.item?.id;
-
-        if (personId) {
-          const updateUrl = `https://mitoredforbusiness.pipedrive.com/api/v1/persons/${personId}?api_token=${process.env.PIPEDRIVE_API_TOKEN}`;
-          await fetch(updateUrl, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              '69f679f9315d268973d4b41fdf161b6080e5f78d': 'unsub',
-            }),
-          });
-        }
+        await markHubSpotUnsub(email.trim().toLowerCase(), process.env.HUBSPOT_SERVICE_KEY);
       } catch (err) {
-        console.error('Pipedrive sync failed (non-fatal)', err);
-        // Don't block the unsub response on a Pipedrive hiccup.
+        console.error('HubSpot sync failed (non-fatal)', err && err.message);
       }
+    } else {
+      console.error('HUBSPOT_SERVICE_KEY not configured; skipped CRM update');
     }
 
     return res.status(200).json({ ok: true });
@@ -104,4 +91,50 @@ export default async function handler(req, res) {
     console.error('Unsub handler error', err);
     return res.status(500).json({ error: 'Internal error' });
   }
+}
+
+const HUBSPOT_API = 'https://api.hubapi.com';
+
+async function markHubSpotUnsub(email, key) {
+  const headers = {
+    Authorization: `Bearer ${key}`,
+    'Content-Type': 'application/json',
+  };
+
+  // 1. Find the contact by email.
+  const searchRes = await fetch(`${HUBSPOT_API}/crm/v3/objects/contacts/search`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      filterGroups: [{ filters: [{ propertyName: 'email', operator: 'EQ', value: email }] }],
+      properties: ['email', 'do_not_contact'],
+      limit: 1,
+    }),
+  });
+  if (!searchRes.ok) {
+    throw new Error(`search ${searchRes.status}`);
+  }
+  const searchJson = await searchRes.json();
+  const contactId = searchJson?.results?.[0]?.id;
+  const props = { properties: { do_not_contact: 'unsub' } };
+
+  // 2a. Update the existing contact.
+  if (contactId) {
+    const upd = await fetch(`${HUBSPOT_API}/crm/v3/objects/contacts/${contactId}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify(props),
+    });
+    if (!upd.ok) throw new Error(`update ${upd.status}`);
+    return;
+  }
+
+  // 2b. No contact yet: create a suppression-only record (email + do_not_contact)
+  // so later Clay upserts by email inherit the opt-out instead of re-enrolling.
+  const create = await fetch(`${HUBSPOT_API}/crm/v3/objects/contacts`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ properties: { email, do_not_contact: 'unsub' } }),
+  });
+  if (!create.ok && create.status !== 409) throw new Error(`create ${create.status}`);
 }
